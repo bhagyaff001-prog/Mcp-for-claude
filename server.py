@@ -1,23 +1,54 @@
 import os
 import re
+import base64
 from pathlib import Path
 
-from starlette.responses import HTMLResponse, PlainTextResponse
+from starlette.responses import HTMLResponse, PlainTextResponse, FileResponse
 from mcp.server.fastmcp import FastMCP, Image
+from google import genai
+from google.genai import types
 
 PORT = int(os.environ.get("PORT", 8000))
 HOST = os.environ.get("HOST", "0.0.0.0")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite")
+VIDEO_MODEL = os.environ.get("GEMINI_VIDEO_MODEL", "gemini-omni-1.1-flash")
 SITE_DIR = Path(os.environ.get("SITE_DIR", Path(__file__).parent / "site"))
 SITE_DIR.mkdir(parents=True, exist_ok=True)
 
 mcp = FastMCP("zero-preview", host=HOST, port=PORT)
 
 
+def get_gemini():
+    # GEMINI_API_KEY environment variable se key padhta hai, code mein kuch nahi
+    return genai.Client()
+
+
 def safe_path(name: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_\-]+\.html?", name):
         raise ValueError("Filename sirf letters, numbers, - _ aur .html ho sakta hai")
     return SITE_DIR / name
+
+
+def safe_video(name: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+\.mp4", name):
+        raise ValueError("Video filename sirf letters, numbers, - _ aur .mp4 ho sakta hai")
+    return SITE_DIR / name
+
+
+def take_screenshot(path: Path, width: int = 390, height: int = 844):
+    from playwright.sync_api import sync_playwright
+
+    errors = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(args=["--no-sandbox"])
+        page = browser.new_page(viewport={"width": width, "height": height})
+        page.on("console", lambda m: errors.append(f"{m.type}: {m.text}") if m.type == "error" else None)
+        page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+        page.goto(path.as_uri(), wait_until="load")
+        png = page.screenshot(full_page=True)
+        browser.close()
+    return png, errors
 
 
 @mcp.tool()
@@ -56,25 +87,50 @@ def delete_html(filename: str) -> str:
 
 @mcp.tool()
 def screenshot_html(filename: str, width: int = 390, height: int = 844):
-    """HTML file ko mini browser mein render karke screenshot aur console errors deta hai."""
-    from playwright.sync_api import sync_playwright
-
+    """HTML file ka screenshot aur console errors deta hai."""
     path = safe_path(filename)
     if not path.exists():
         return f"File nahi mili: {filename}"
+    png, errors = take_screenshot(path, width, height)
+    return [Image(data=png, format="png"), "Console errors: " + ("\n".join(errors) if errors else "none")]
 
-    errors = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(args=["--no-sandbox"])
-        page = browser.new_page(viewport={"width": width, "height": height})
-        page.on("console", lambda m: errors.append(f"{m.type}: {m.text}") if m.type == "error" else None)
-        page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
-        page.goto(path.as_uri(), wait_until="load")
-        png = page.screenshot(full_page=True)
-        browser.close()
 
-    report = "Console errors: " + ("\n".join(errors) if errors else "none")
-    return [Image(data=png, format="png"), report]
+@mcp.tool()
+def ask_gemini(task: str, filename: str = "") -> str:
+    """Gemini se jawab ya HTML file ka review karwata hai."""
+    contents = task
+    if filename:
+        code = safe_path(filename).read_text(encoding="utf-8")
+        contents = f"{task}\n\nHTML code:\n```html\n{code}\n```"
+    resp = get_gemini().models.generate_content(model=TEXT_MODEL, contents=contents)
+    return resp.text
+
+
+@mcp.tool()
+def review_visual(filename: str, task: str = "Is page mein visual errors dhoondho aur exact fix batao.") -> str:
+    """Screenshot aur code dono Gemini ko bhejta hai, jo visual errors aur fixes batata hai."""
+    path = safe_path(filename)
+    png, errors = take_screenshot(path)
+    code = path.read_text(encoding="utf-8")
+    prompt = f"{task}\n\nConsole errors: {errors or 'none'}\n\nHTML code:\n```html\n{code}\n```"
+    resp = get_gemini().models.generate_content(
+        model=TEXT_MODEL,
+        contents=[types.Part.from_bytes(data=png, mime_type="image/png"), prompt],
+    )
+    return resp.text
+
+
+@mcp.tool()
+def generate_video(prompt: str, filename: str = "video.mp4", aspect_ratio: str = "16:9", resolution: str = "720p") -> str:
+    """Gemini Omni se video banata hai aur preview link deta hai."""
+    path = safe_video(filename)
+    interaction = get_gemini().interactions.create(
+        model=VIDEO_MODEL,
+        input=prompt,
+        response_format={"type": "video", "aspect_ratio": aspect_ratio, "resolution": resolution},
+    )
+    path.write_bytes(base64.b64decode(interaction.output_video.data))
+    return f"Video ready: {PUBLIC_URL}/video/{path.name}"
 
 
 @mcp.custom_route("/view/{filename}", methods=["GET"])
@@ -86,6 +142,17 @@ async def view(request):
     if not path.exists():
         return PlainTextResponse("Not found", status_code=404)
     return HTMLResponse(path.read_text(encoding="utf-8"))
+
+
+@mcp.custom_route("/video/{filename}", methods=["GET"])
+async def video(request):
+    try:
+        path = safe_video(request.path_params["filename"])
+    except ValueError:
+        return PlainTextResponse("Invalid filename", status_code=400)
+    if not path.exists():
+        return PlainTextResponse("Not found", status_code=404)
+    return FileResponse(path, media_type="video/mp4")
 
 
 @mcp.custom_route("/", methods=["GET"])

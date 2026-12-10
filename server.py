@@ -18,10 +18,15 @@ SITE_DIR.mkdir(parents=True, exist_ok=True)
 
 mcp = FastMCP("zero-preview", host=HOST, port=PORT)
 
+_gemini_client = None
+
 
 def get_gemini():
-    # GEMINI_API_KEY environment variable se key padhta hai, code mein kuch nahi
-    return genai.Client()
+    # Client ek baar banega aur baar-baar reuse hoga
+    global _gemini_client
+    if _gemini_client is None:
+        _gemini_client = genai.Client()
+    return _gemini_client
 
 
 def safe_path(name: str) -> Path:

@@ -1,25 +1,96 @@
 import os
+import re
+from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from starlette.responses import HTMLResponse, PlainTextResponse
+from mcp.server.fastmcp import FastMCP, Image
 
-mcp = FastMCP(
-    "Numbers and Greetings",
-    host=os.getenv("HOST", "0.0.0.0"),
-    port=int(os.getenv("PORT", "8000")),
-    streamable_http_path="/mcp",
-)
+PORT = int(os.environ.get("PORT", 8000))
+HOST = os.environ.get("HOST", "0.0.0.0")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+SITE_DIR = Path(os.environ.get("SITE_DIR", Path(__file__).parent / "site"))
+SITE_DIR.mkdir(parents=True, exist_ok=True)
+
+mcp = FastMCP("zero-preview", host=HOST, port=PORT)
+
+
+def safe_path(name: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+\.html?", name):
+        raise ValueError("Filename sirf letters, numbers, - _ aur .html ho sakta hai")
+    return SITE_DIR / name
 
 
 @mcp.tool()
-def add_numbers(a: float, b: float) -> float:
-    """Do numbers ko jodkar result return kare."""
-    return a + b
+def save_html(filename: str, content: str) -> str:
+    """HTML file save karta hai. Save ke baad preview link milta hai."""
+    path = safe_path(filename)
+    path.write_text(content, encoding="utf-8")
+    return f"Saved. Preview: {PUBLIC_URL}/view/{filename}"
 
 
 @mcp.tool()
-def greet(name: str) -> str:
-    """Diye gaye naam ke liye greeting return kare."""
-    return f"Namaste, {name}!"
+def list_html() -> list[str]:
+    """Saved HTML files ki list deta hai."""
+    return sorted(p.name for p in SITE_DIR.glob("*.htm*"))
+
+
+@mcp.tool()
+def read_html(filename: str) -> str:
+    """Saved HTML file ka content padhta hai."""
+    return safe_path(filename).read_text(encoding="utf-8")
+
+
+@mcp.tool()
+def preview_link(filename: str) -> str:
+    """Browser mein preview karne ka link deta hai."""
+    safe_path(filename)
+    return f"{PUBLIC_URL}/view/{filename}"
+
+
+@mcp.tool()
+def delete_html(filename: str) -> str:
+    """HTML file delete karta hai."""
+    safe_path(filename).unlink(missing_ok=True)
+    return f"Deleted {filename}"
+
+
+@mcp.tool()
+def screenshot_html(filename: str, width: int = 390, height: int = 844):
+    """HTML file ko mini browser mein render karke screenshot aur console errors deta hai."""
+    from playwright.sync_api import sync_playwright
+
+    path = safe_path(filename)
+    if not path.exists():
+        return f"File nahi mili: {filename}"
+
+    errors = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(args=["--no-sandbox"])
+        page = browser.new_page(viewport={"width": width, "height": height})
+        page.on("console", lambda m: errors.append(f"{m.type}: {m.text}") if m.type == "error" else None)
+        page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+        page.goto(path.as_uri(), wait_until="load")
+        png = page.screenshot(full_page=True)
+        browser.close()
+
+    report = "Console errors: " + ("\n".join(errors) if errors else "none")
+    return [Image(data=png, format="png"), report]
+
+
+@mcp.custom_route("/view/{filename}", methods=["GET"])
+async def view(request):
+    try:
+        path = safe_path(request.path_params["filename"])
+    except ValueError:
+        return PlainTextResponse("Invalid filename", status_code=400)
+    if not path.exists():
+        return PlainTextResponse("Not found", status_code=404)
+    return HTMLResponse(path.read_text(encoding="utf-8"))
+
+
+@mcp.custom_route("/", methods=["GET"])
+async def home(request):
+    return PlainTextResponse("ZERO preview server running")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import os
 import re
 import base64
+import asyncio
 from pathlib import Path
 
 from starlette.responses import HTMLResponse, PlainTextResponse, FileResponse
@@ -43,6 +44,8 @@ def safe_video(name: str) -> Path:
 
 
 def take_screenshot(path: Path, width: int = 390, height: int = 844):
+    # Sync Playwright asyncio loop ke andar nahi chal sakta, isliye ise
+    # asyncio.to_thread() ke through alag worker thread mein chalaya jata hai.
     from playwright.sync_api import sync_playwright
 
     errors = []
@@ -92,12 +95,15 @@ def delete_html(filename: str) -> str:
 
 
 @mcp.tool()
-def screenshot_html(filename: str, width: int = 390, height: int = 844):
+async def screenshot_html(filename: str, width: int = 390, height: int = 844):
     """HTML file ka screenshot aur console errors deta hai."""
     path = safe_path(filename)
     if not path.exists():
         return f"File nahi mili: {filename}"
-    png, errors = take_screenshot(path, width, height)
+    try:
+        png, errors = await asyncio.to_thread(take_screenshot, path, width, height)
+    except Exception as e:
+        return f"Screenshot fail: {e}"
     return [Image(data=png, format="png"), "Console errors: " + ("\n".join(errors) if errors else "none")]
 
 
@@ -116,16 +122,20 @@ def ask_gemini(task: str, filename: str = "") -> str:
 
 
 @mcp.tool()
-def review_visual(filename: str, task: str = "Is page mein visual errors dhoondho aur exact fix batao.") -> str:
+async def review_visual(filename: str, task: str = "Is page mein visual errors dhoondho aur exact fix batao.") -> str:
     """Screenshot aur code dono Gemini ko bhejta hai, jo visual errors aur fixes batata hai."""
     path = safe_path(filename)
     if not path.exists():
         return f"File nahi mili: {filename}"
-    png, errors = take_screenshot(path)
+    try:
+        png, errors = await asyncio.to_thread(take_screenshot, path)
+    except Exception as e:
+        return f"Screenshot fail: {e}"
     code = path.read_text(encoding="utf-8")
     prompt = f"{task}\n\nConsole errors: {errors or 'none'}\n\nHTML code:\n```html\n{code}\n```"
     try:
-        resp = get_gemini().models.generate_content(
+        resp = await asyncio.to_thread(
+            get_gemini().models.generate_content,
             model=TEXT_MODEL,
             contents=[types.Part.from_bytes(data=png, mime_type="image/png"), prompt],
         )

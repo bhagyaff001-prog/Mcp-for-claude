@@ -13,6 +13,7 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite")
 VIDEO_MODEL = os.environ.get("GEMINI_VIDEO_MODEL", "gemini-omni-1.1-flash")
+API_VERSION = os.environ.get("GEMINI_API_VERSION", "v1beta")
 SITE_DIR = Path(os.environ.get("SITE_DIR", Path(__file__).parent / "site"))
 SITE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -22,10 +23,10 @@ _gemini_client = None
 
 
 def get_gemini():
-    # Client ek baar banega aur baar-baar reuse hoga
+    # Client ek baar banega aur reuse hoga; interactions API ke liye v1beta zaroori hai
     global _gemini_client
     if _gemini_client is None:
-        _gemini_client = genai.Client()
+        _gemini_client = genai.Client(http_options={"api_version": API_VERSION})
     return _gemini_client
 
 
@@ -107,34 +108,60 @@ def ask_gemini(task: str, filename: str = "") -> str:
     if filename:
         code = safe_path(filename).read_text(encoding="utf-8")
         contents = f"{task}\n\nHTML code:\n```html\n{code}\n```"
-    resp = get_gemini().models.generate_content(model=TEXT_MODEL, contents=contents)
-    return resp.text
+    try:
+        resp = get_gemini().models.generate_content(model=TEXT_MODEL, contents=contents)
+        return resp.text
+    except Exception as e:
+        return f"Gemini fail ({TEXT_MODEL}): {e}"
 
 
 @mcp.tool()
 def review_visual(filename: str, task: str = "Is page mein visual errors dhoondho aur exact fix batao.") -> str:
     """Screenshot aur code dono Gemini ko bhejta hai, jo visual errors aur fixes batata hai."""
     path = safe_path(filename)
+    if not path.exists():
+        return f"File nahi mili: {filename}"
     png, errors = take_screenshot(path)
     code = path.read_text(encoding="utf-8")
     prompt = f"{task}\n\nConsole errors: {errors or 'none'}\n\nHTML code:\n```html\n{code}\n```"
-    resp = get_gemini().models.generate_content(
-        model=TEXT_MODEL,
-        contents=[types.Part.from_bytes(data=png, mime_type="image/png"), prompt],
-    )
-    return resp.text
+    try:
+        resp = get_gemini().models.generate_content(
+            model=TEXT_MODEL,
+            contents=[types.Part.from_bytes(data=png, mime_type="image/png"), prompt],
+        )
+        return resp.text
+    except Exception as e:
+        return f"Gemini fail ({TEXT_MODEL}): {e}"
+
+
+@mcp.tool()
+def list_models() -> list[str]:
+    """API key se available Gemini models ki list deta hai (sahi model name check karne ke liye)."""
+    try:
+        return sorted(m.name for m in get_gemini().models.list())
+    except Exception as e:
+        return [f"List fail: {e}"]
 
 
 @mcp.tool()
 def generate_video(prompt: str, filename: str = "video.mp4", aspect_ratio: str = "16:9", resolution: str = "720p") -> str:
     """Gemini Omni se video banata hai aur preview link deta hai."""
     path = safe_video(filename)
-    interaction = get_gemini().interactions.create(
-        model=VIDEO_MODEL,
-        input=prompt,
-        response_format={"type": "video", "aspect_ratio": aspect_ratio, "resolution": resolution},
-    )
-    path.write_bytes(base64.b64decode(interaction.output_video.data))
+    try:
+        interaction = get_gemini().interactions.create(
+            model=VIDEO_MODEL,
+            input=prompt,
+            response_format={"type": "video", "aspect_ratio": aspect_ratio, "resolution": resolution},
+        )
+    except Exception as e:
+        return f"Video fail ({VIDEO_MODEL}, {API_VERSION}): {e}"
+
+    video = getattr(interaction, "output_video", None)
+    if video is None or not getattr(video, "data", None):
+        return f"Video data nahi mila. Raw response: {interaction}"
+
+    data = video.data
+    path.write_bytes(data if isinstance(data, bytes) else base64.b64decode(data))
     return f"Video ready: {PUBLIC_URL}/video/{path.name}"
 
 
@@ -162,8 +189,9 @@ async def video(request):
 
 @mcp.custom_route("/", methods=["GET"])
 async def home(request):
-    return PlainTextResponse("ZERO preview server running")
+    return PlainTextResponse(f"ZERO preview server running | video={VIDEO_MODEL} | api={API_VERSION}")
 
 
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
+    

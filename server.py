@@ -1,9 +1,13 @@
 """
-ZERO preview MCP server (v4) - "0i"
+ZeroEye preview MCP server (v4.1)
 
 Env vars
   PORT, HOST, PUBLIC_URL (default: RENDER_EXTERNAL_URL)
-  MCP_AUTH_TOKEN        REQUIRED. Header (Authorization: Bearer / X-API-Key) ya ?key=
+  MCP_AUTH_TOKEN        REQUIRED. Header (Authorization: Bearer / X-API-Key). URL mein token nahi jata.
+  OAUTH_SECRET          OAuth access token sign karne ki key (default: MCP_AUTH_TOKEN)
+  OAUTH_CLIENT_ID       Claude connector ka client ID (default: zeroeye-claude)
+  WEBSITE_LOGIN_URL     Login page (Vercel link)
+  WEBSITE_CALLBACK_SECRET  Login page aur server ke beech shared secret
   ALLOW_NO_AUTH=1       sirf local testing ke liye
   SITE_DIR              persistent disk path (Render paid disk: /var/data/site)
   MAX_HTML_BYTES, RATE_LIMIT_PER_MIN, BROWSER_IDLE_SECS, CARD_TOKEN_TTL
@@ -25,6 +29,7 @@ import re
 import json
 import time
 import hmac
+import secrets
 import base64
 import shutil
 import asyncio
@@ -34,7 +39,8 @@ import functools
 import contextvars
 from collections import defaultdict, deque
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
+from hashlib import sha256
 from typing import Optional
 
 import httpx
@@ -43,6 +49,7 @@ from starlette.responses import (
     HTMLResponse,
     FileResponse,
     JSONResponse,
+    RedirectResponse,
     StreamingResponse,
 )
 from mcp.server.fastmcp import FastMCP, Image
@@ -51,7 +58,7 @@ from google.genai import types
 from playwright.async_api import async_playwright
 
 # ---------------------------------------------------------------- config
-VERSION = "4.0"
+VERSION = "4.1"
 PORT = int(os.environ.get("PORT", 8000))
 HOST = os.environ.get("HOST", "0.0.0.0")
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")).rstrip("/")
@@ -65,6 +72,20 @@ BROWSER_IDLE_SECS = int(os.environ.get("BROWSER_IDLE_SECS", 120))
 CARD_TOKEN_TTL = int(os.environ.get("CARD_TOKEN_TTL", 12 * 3600))
 VERCEL_TOKEN = os.environ.get("VERCEL_TOKEN", "")
 VERCEL_TEAM_ID = os.environ.get("VERCEL_TEAM_ID", "")
+
+# OAuth (Claude connector login)
+OAUTH_SECRET = os.environ.get("OAUTH_SECRET") or AUTH_TOKEN
+OAUTH_CLIENT_ID = os.environ.get("OAUTH_CLIENT_ID", "zeroeye-claude")
+WEBSITE_LOGIN_URL = os.environ.get(
+    "WEBSITE_LOGIN_URL",
+    "https://zeroeye-login-devloperbhagya10-5810s-projects.vercel.app/",
+)
+WEBSITE_CALLBACK_SECRET = os.environ.get("WEBSITE_CALLBACK_SECRET", "")
+ALLOWED_REDIRECTS = {
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+}
+ACCESS_TTL = 30 * 24 * 3600
 
 SITE_DIR = Path(os.environ.get("SITE_DIR", Path(__file__).parent / "site"))
 SITE_DIR.mkdir(parents=True, exist_ok=True)
@@ -382,9 +403,8 @@ async def log_event(message: str, status: str = "info") -> str:
 
 @tool()
 async def live_link() -> str:
-    """Live activity page ka link deta hai. Isme main token hota hai, kisi ko share mat karna."""
-    key = f"?key={AUTH_TOKEN}" if AUTH_TOKEN else ""
-    return f"{PUBLIC_URL}/live{key}"
+    """Live activity page ka link deta hai (short-lived token ke saath, main token nahi)."""
+    return f"{PUBLIC_URL}/live?ct={make_card_token()}"
 
 
 @tool(track=False)
@@ -769,7 +789,7 @@ body.compact header{display:none}
 <script>
 const compact=document.body.classList.contains('compact');
 const q=new URLSearchParams(location.search);
-const auth=q.get('ct')?'ct='+encodeURIComponent(q.get('ct')):'key='+encodeURIComponent(q.get('key')||'');
+const auth='ct='+encodeURIComponent(q.get('ct')||'');
 const box=document.getElementById('cards'),empty=document.getElementById('empty'),dot=document.getElementById('dot');
 const MAX=compact?5:40,ICON={info:'ℹ️',working:'⏳',ok:'✅',warn:'⚠️',error:'❌'},cards=new Map();
 function upsert(d){
@@ -874,13 +894,13 @@ def authorized(path: str, headers: dict, qs: dict) -> bool:
     if not AUTH_TOKEN:
         return True
     auth = headers.get(b"authorization", b"").decode()
-    if auth.lower().startswith("bearer ") and _token_ok(auth[7:].strip()):
-        return True
+    if auth.lower().startswith("bearer "):
+        bearer = auth[7:].strip()
+        if _token_ok(bearer) or verify_access_token(bearer):
+            return True
     if _token_ok(headers.get(b"x-api-key", b"").decode()):
         return True
-    if _token_ok((qs.get("key") or [""])[0]):
-        return True
-    if path.startswith(("/card", "/events")) and verify_card_token((qs.get("ct") or [""])[0]):
+    if path.startswith(("/card", "/events", "/live")) and verify_card_token((qs.get("ct") or [""])[0]):
         return True
     return False
 
@@ -905,13 +925,100 @@ class Guard:
             headers = dict(scope["headers"])
             qs = parse_qs(scope["query_string"].decode())
             if not authorized(scope["path"], headers, qs):
-                return await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+                hdr = {"WWW-Authenticate": f'Bearer resource_metadata="{PUBLIC_URL}/.well-known/oauth-protected-resource"'}
+                return await JSONResponse({"error": "unauthorized"}, status_code=401, headers=hdr)(scope, receive, send)
             if scope["path"].startswith("/mcp"):
                 fwd = headers.get(b"x-forwarded-for", b"").decode().split(",")[0].strip()
                 ip = fwd or (scope.get("client") or ["?"])[0]
                 if self._limited(ip):
                     return await JSONResponse({"error": "rate limited"}, status_code=429)(scope, receive, send)
         await self.app(scope, receive, send)
+
+
+# ---------------------------------------------------------------- OAuth (Claude connector login via website)
+def _b64(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def make_access_token(user: str) -> str:
+    payload = _b64(json.dumps({"sub": user, "exp": int(time.time()) + ACCESS_TTL}).encode())
+    sig = hmac.new(OAUTH_SECRET.encode(), payload.encode(), "sha256").hexdigest()
+    return f"{payload}.{sig}"
+
+
+def verify_access_token(tok: str) -> bool:
+    try:
+        payload, sig = tok.split(".", 1)
+        good = hmac.new(OAUTH_SECRET.encode(), payload.encode(), "sha256").hexdigest()
+        if not hmac.compare_digest(sig, good):
+            return False
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return data["exp"] > time.time()
+    except Exception:
+        return False
+
+
+PENDING: dict = {}  # rid -> login request (10 min)
+CODES: dict = {}    # auth code -> grant (2 min)
+
+
+@mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET"])
+async def oauth_resource(request):
+    return JSONResponse({"resource": f"{PUBLIC_URL}/mcp", "authorization_servers": [PUBLIC_URL]})
+
+
+@mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
+async def oauth_server(request):
+    return JSONResponse({
+        "issuer": PUBLIC_URL,
+        "authorization_endpoint": f"{PUBLIC_URL}/oauth/authorize",
+        "token_endpoint": f"{PUBLIC_URL}/oauth/token",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+    })
+
+
+@mcp.custom_route("/oauth/authorize", methods=["GET"])
+async def oauth_authorize(request):
+    p = request.query_params
+    if (p.get("response_type") != "code" or p.get("client_id") != OAUTH_CLIENT_ID
+            or p.get("redirect_uri") not in ALLOWED_REDIRECTS
+            or p.get("code_challenge_method") != "S256" or not p.get("code_challenge")):
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
+    rid = secrets.token_urlsafe(24)
+    PENDING[rid] = {"redirect_uri": p["redirect_uri"], "state": p.get("state", ""),
+                    "challenge": p["code_challenge"], "exp": time.time() + 600}
+    return RedirectResponse(f"{WEBSITE_LOGIN_URL}?{urlencode({'rid': rid})}")
+
+
+@mcp.custom_route("/oauth/complete", methods=["GET"])
+async def oauth_complete(request):
+    # Login page ke baad yahan redirect hota hai (rid, user, sig ke saath)
+    p = request.query_params
+    rid, user, sig = p.get("rid", ""), p.get("user", ""), p.get("sig", "")
+    good = hmac.new(WEBSITE_CALLBACK_SECRET.encode(), f"{rid}|{user}".encode(), "sha256").hexdigest()
+    pend = PENDING.pop(rid, None)
+    if not WEBSITE_CALLBACK_SECRET or not hmac.compare_digest(sig, good) or not pend or pend["exp"] < time.time():
+        return HTMLResponse("Login expire ho gaya ya invalid hai. Connector se dobara connect karo.", status_code=400)
+    code = secrets.token_urlsafe(32)
+    CODES[code] = {"user": user, "challenge": pend["challenge"],
+                   "redirect_uri": pend["redirect_uri"], "exp": time.time() + 120}
+    return RedirectResponse(f"{pend['redirect_uri']}?{urlencode({'code': code, 'state': pend['state']})}")
+
+
+@mcp.custom_route("/oauth/token", methods=["POST"])
+async def oauth_token(request):
+    form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
+    grant = CODES.pop(form.get("code", ""), None)
+    if not grant or grant["exp"] < time.time() or form.get("redirect_uri") != grant["redirect_uri"]:
+        return JSONResponse({"error": "invalid_grant"}, status_code=400)
+    calc = _b64(sha256(form.get("code_verifier", "").encode()).digest())  # PKCE check
+    if not hmac.compare_digest(calc, grant["challenge"]):
+        return JSONResponse({"error": "invalid_grant"}, status_code=400)
+    return JSONResponse({"access_token": make_access_token(grant["user"]),
+                         "token_type": "Bearer", "expires_in": ACCESS_TTL})
 
 
 # ---------------------------------------------------------------- main
